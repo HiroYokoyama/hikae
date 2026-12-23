@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.1
+
+### Changed
+
+- `$RECYCLE.BIN` and `System Volume Information` at the top of a source or destination are no longer copied or deleted. Mirroring a whole drive used to replace the destination drive's recycle bin and report an error for the other folder. Copies made by earlier versions stay in the destination.
+
+### Fixed
+
+- A preview that read everything and found nothing to do was not remembered, so every later preview read everything again.
+- One folder that administrators cannot open, anywhere on the drive, stopped the change journal from being used.
+- A folder excluded with a pattern such as `build/` lost its contents in the destination when the source had a file of the same name.
+- In exclusion patterns, `?` and `[...]` did not match characters such as Japanese ones, and letter case was ignored only for ASCII.
+- A folder removed from the source but still holding an excluded file in the destination was listed for deletion on every run.
+- On Linux, files whose names are not Unicode, such as Shift-JIS ones, could be mistaken for each other and left out.
+
 ## 1.0.0
 
 The first official release. Hayakagami is now called Hikae (控え, a spare copy). Everything carries over by itself, so nothing needs to be set up again.
