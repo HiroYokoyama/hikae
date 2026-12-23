@@ -54,6 +54,7 @@ On Windows, turn on **Use the NTFS change journal** under **Advanced** (`--usn` 
 - Most drives need administrator rights to read the journal. Windows asks for permission once per window: when a pattern file is opened, or at the first preview or run otherwise. The rights are used only to read the journal, by a small helper process. Copying and deleting never run with them.
 - If you decline, or on the command line without those rights, the source is listed as usual.
 - The source is also listed as usual when the journal was recreated, no longer reaches back to the last run, or names too many changed folders, and at every full check.
+- Windows keeps only the latest part of the journal, often 32 MB, which a busy drive can fill within days. If the source is listed as usual whenever some time has passed, enlarge the journal as an administrator, to 1 GB for example: `fsutil usn createjournal m=1073741824 a=8388608 D:`
 - Changes made while the drive was attached to another operating system may not be recorded. Run a full check after that.
 - Volumes without a journal are not set up for you yet.
 
@@ -95,6 +96,7 @@ It also behaves as follows:
 - A folder that cannot be read is left alone: nothing in it is copied or deleted.
 - Symbolic links and junctions are never followed. By default they are not copied either (see [Links](#links)).
 - Excluded files are not deleted from the destination.
+- `$RECYCLE.BIN` and `System Volume Information` at the top of a source or destination are left alone, since they belong to each drive.
 - Files are copied to a temporary name, forced onto the disk and then swapped in, so an interruption or power cut does not damage the existing copy. This makes copying many small files slower.
 
 ## Usage

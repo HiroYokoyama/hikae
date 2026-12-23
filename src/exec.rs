@@ -264,18 +264,7 @@ fn copy_all(plan: &Plan, shared: &Shared) {
     });
 }
 
-/// Applies the plan. Deletions covered by `plan.guard` need `allow_guarded`.
-pub fn execute(plan: Plan, ctx: &RunContext, allow_guarded: bool) -> Result<Report, MirrorError> {
-    if let (Some(reason), false) = (&plan.guard, allow_guarded) {
-        return Err(MirrorError::Guard(reason.clone()));
-    }
-    fs::create_dir_all(&plan.dest).map_err(|e| {
-        MirrorError::Fatal(trf!(
-            "Cannot create the destination: {}: {e}",
-            "保存先を作成できません: {}: {e}",
-            display_path(&plan.dest)
-        ))
-    })?;
+fn save_index(plan: &Plan, ctx: &RunContext) {
     if let Some(index) = &plan.source_index {
         // These listings describe the source at the saved position, whatever
         // happens to the destination. If saving fails, the older file still holds.
@@ -287,6 +276,75 @@ pub fn execute(plan: Plan, ctx: &RunContext, allow_guarded: bool) -> Result<Repo
             ));
         }
     }
+}
+
+/// Saves the destination's state, then ties the destination to it.
+fn save_state(plan: &mut Plan, evict: HashSet<PathBuf>, ctx: &RunContext) {
+    let mut dirs = std::mem::take(&mut plan.state);
+    for rel in evict {
+        dirs.remove(&rel);
+    }
+    let run_id = cache::new_run_id();
+    let cache_file = CacheFile {
+        run_id: run_id.clone(),
+        volume_id: plan.volume_id.clone(),
+        last_full: plan.last_full,
+        dirs,
+    };
+    match cache::save(&plan.cache_file, &cache_file) {
+        Ok(()) => {
+            if let Err(e) = cache::write_marker(&plan.dest, &run_id) {
+                ctx.log(trf!(
+                    "Could not record the state: {e}",
+                    "状態を記録できませんでした: {e}"
+                ));
+            }
+        }
+        Err(e) => ctx.log(trf!(
+            "Could not save the cache: {e}",
+            "キャッシュを保存できませんでした: {e}"
+        )),
+    }
+}
+
+/// Saves what a comparison learned when it found nothing to do. Without this, a
+/// preview that read everything would be repeated in full by the next one. The
+/// mirrored files are not touched, and a destination never mirrored to is left alone.
+pub fn record_idle(plan: &mut Plan, ctx: &RunContext) {
+    if plan.recorded || plan.has_work() || plan.guard.is_some() || !plan.had_marker {
+        return;
+    }
+    save_index(plan, ctx);
+    if plan.cache_enabled && !matches!(plan.dest_scan, crate::plan::DestScan::Cached) {
+        let evict = std::mem::take(&mut plan.evict);
+        save_state(plan, evict, ctx);
+    }
+    plan.recorded = true;
+}
+
+/// Applies the plan. Deletions covered by `plan.guard` need `allow_guarded`.
+pub fn execute(
+    mut plan: Plan,
+    ctx: &RunContext,
+    allow_guarded: bool,
+) -> Result<Report, MirrorError> {
+    if let (Some(reason), false) = (&plan.guard, allow_guarded) {
+        return Err(MirrorError::Guard(reason.clone()));
+    }
+    if plan.recorded {
+        return Ok(Report {
+            scan_errors: plan.scan_errors,
+            ..Report::default()
+        });
+    }
+    fs::create_dir_all(&plan.dest).map_err(|e| {
+        MirrorError::Fatal(trf!(
+            "Cannot create the destination: {}: {e}",
+            "保存先を作成できません: {}: {e}",
+            display_path(&plan.dest)
+        ))
+    })?;
+    save_index(&plan, ctx);
     if !plan.has_work() && matches!(plan.dest_scan, crate::plan::DestScan::Cached) {
         return Ok(Report {
             scan_errors: plan.scan_errors,
@@ -387,31 +445,8 @@ pub fn execute(plan: Plan, ctx: &RunContext, allow_guarded: bool) -> Result<Repo
     };
 
     if plan.cache_enabled && !shared.disk_full.load(Ordering::Relaxed) {
-        let mut dirs = plan.state;
-        for rel in shared.evict.into_inner().unwrap() {
-            dirs.remove(&rel);
-        }
-        let run_id = cache::new_run_id();
-        let cache_file = CacheFile {
-            run_id: run_id.clone(),
-            volume_id: plan.volume_id,
-            last_full: plan.last_full,
-            dirs,
-        };
-        match cache::save(&plan.cache_file, &cache_file) {
-            Ok(()) => {
-                if let Err(e) = cache::write_marker(&plan.dest, &run_id) {
-                    ctx.log(trf!(
-                        "Could not record the state: {e}",
-                        "状態を記録できませんでした: {e}"
-                    ));
-                }
-            }
-            Err(e) => ctx.log(trf!(
-                "Could not save the cache: {e}",
-                "キャッシュを保存できませんでした: {e}"
-            )),
-        }
+        let evict = shared.evict.into_inner().unwrap();
+        save_state(&mut plan, evict, ctx);
     } else if !plan.cache_enabled {
         cache::discard(&plan.cache_file);
     }
