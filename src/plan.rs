@@ -93,6 +93,9 @@ pub struct Plan {
     pub delete_dirs: Vec<PathBuf>,
     pub warnings: Vec<String>,
     pub stats: PlanStats,
+    /// The state of this plan is already saved, so carrying it out does nothing.
+    pub(crate) recorded: bool,
+    pub(crate) had_marker: bool,
     /// The reason deletion needs explicit approval, if any.
     pub guard: Option<String>,
     pub scan_errors: u64,
@@ -192,6 +195,8 @@ struct Output {
     state: DirMap,
     source_state: DirMap,
     evict: HashSet<PathBuf>,
+    /// Items left in folders that are otherwise being removed.
+    kept: Vec<PathBuf>,
     fatal: Option<String>,
 }
 
@@ -222,8 +227,16 @@ fn rel_text(rel: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/")
 }
 
-fn is_marker(rel: &Path, name: &std::ffi::OsStr) -> bool {
-    rel.as_os_str().is_empty() && (name == MARKER_NAME || name == LEGACY_MARKER_NAME)
+/// Folders Windows keeps at the top of every drive. They belong to that drive
+/// alone: copying or deleting them would empty the other drive's recycle bin.
+const SYSTEM_FOLDERS: [&str; 2] = ["$RECYCLE.BIN", "System Volume Information"];
+
+/// Items at the top of either side that are never copied or deleted.
+fn is_reserved(rel: &Path, name: &std::ffi::OsStr) -> bool {
+    rel.as_os_str().is_empty()
+        && (name == MARKER_NAME
+            || name == LEGACY_MARKER_NAME
+            || SYSTEM_FOLDERS.iter().any(|f| name.eq_ignore_ascii_case(f)))
 }
 
 /// The metadata a destination folder should end up with.
@@ -410,6 +423,7 @@ impl Walker<'_> {
                     out.evict.insert(parent.to_path_buf());
                 }
                 out.evict.insert(rel.clone());
+                out.kept.push(rel.join("unread"));
                 return None;
             }
         };
@@ -437,7 +451,7 @@ impl Walker<'_> {
             let path = rel.join(&e.name);
             let tmp = is_tmp(&e.name);
             if !tmp && self.excluded(rel, &e.name, is_dir || e.kind == Kind::DirLink) {
-                // Keep it: the parent folder's removal will then stop harmlessly.
+                out.kept.push(path);
                 continue;
             }
             match e.kind {
@@ -662,7 +676,7 @@ impl Walker<'_> {
         state: &mut Vec<Entry>,
         children: &mut Vec<(PathBuf, Mode)>,
     ) {
-        if is_marker(rel, &s.name) {
+        if is_reserved(rel, &s.name) {
             return;
         }
         let is_dir = s.kind == Kind::Dir;
@@ -710,7 +724,7 @@ impl Walker<'_> {
         state: &mut Vec<Entry>,
         children: &mut Vec<(PathBuf, Mode)>,
     ) {
-        if is_marker(rel, &d.name) {
+        if is_reserved(rel, &d.name) {
             return;
         }
         let path = rel.join(&d.name);
@@ -741,7 +755,7 @@ impl Walker<'_> {
         state: &mut Vec<Entry>,
         children: &mut Vec<(PathBuf, Mode)>,
     ) {
-        if is_marker(rel, &s.name) {
+        if is_reserved(rel, &s.name) {
             return;
         }
         let path = rel.join(&s.name);
@@ -749,6 +763,16 @@ impl Walker<'_> {
             local.stats.dest_files += 1;
         }
         if self.excluded(rel, &s.name, s.kind == Kind::Dir) {
+            state.push(d.clone());
+            return;
+        }
+        if matches!(d.kind, Kind::Dir | Kind::DirLink) && self.excluded(rel, &d.name, true) {
+            // A folder-only pattern, and the source has something else by that name.
+            local.warnings.push(trf!(
+                "Skipped because an excluded folder has the same name in the destination: {}",
+                "保存先に同じ名前の除外フォルダがあるため処理しません: {}",
+                rel_text(&path)
+            ));
             state.push(d.clone());
             return;
         }
@@ -1120,6 +1144,21 @@ pub fn scan(spec: &PairSpec, options: &ScanOptions, ctx: &RunContext) -> Result<
     if ctx.cancelled() {
         return Err(MirrorError::Cancelled);
     }
+    // A folder holding something to keep cannot be removed, so it is not planned.
+    // It is no part of the saved state, so the next run reads it from disk.
+    let holding: HashSet<&Path> = out
+        .kept
+        .iter()
+        .flat_map(|path| path.ancestors().skip(1))
+        .collect();
+    let evict = &mut out.evict;
+    out.delete_dirs.retain(|rel| {
+        let keep = holding.contains(rel.as_path());
+        if keep {
+            evict.extend(rel.parent().map(Path::to_path_buf));
+        }
+        !keep
+    });
     out.copies.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
     out.mkdirs.sort_unstable();
     out.links.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
@@ -1229,6 +1268,8 @@ pub fn scan(spec: &PairSpec, options: &ScanOptions, ctx: &RunContext) -> Result<
         delete_dirs: out.delete_dirs,
         warnings: out.warnings,
         stats: out.stats,
+        recorded: false,
+        had_marker,
         guard,
         scan_errors: out.scan_errors,
         state: out.state,

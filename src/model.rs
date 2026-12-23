@@ -291,7 +291,15 @@ impl RunContext {
 /// differing only in case are one file on Windows and macOS, and macOS also
 /// treats Unicode normalization forms as equal.
 pub fn name_key(name: &OsStr) -> String {
-    let text = name.to_string_lossy();
+    let Some(text) = name.to_str() else {
+        // Replacing what is not Unicode would make different names equal, such as
+        // Shift-JIS names on Linux. No real name contains the leading NUL.
+        let bytes = crate::platform::os_to_bytes(name);
+        return bytes.iter().fold(String::from("\0"), |mut key, byte| {
+            key.push_str(&format!("{byte:02x}"));
+            key
+        });
+    };
     #[cfg(target_os = "macos")]
     {
         use unicode_normalization::UnicodeNormalization;
@@ -303,6 +311,6 @@ pub fn name_key(name: &OsStr) -> String {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        text.into_owned()
+        text.to_owned()
     }
 }

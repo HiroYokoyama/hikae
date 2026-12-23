@@ -308,3 +308,49 @@ fn turning_the_journal_off_lists_everything() {
     assert_eq!(plan.source_scan, SourceScan::Disk);
     assert_eq!(plan.copies.len(), 1);
 }
+
+/// A folder with no permissions at all, given back so that it can be deleted.
+struct Locked(Vec<PathBuf>);
+
+impl Locked {
+    fn icacls(path: &Path, args: &[&str]) {
+        let done = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "icacls {}", path.display());
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            Self::icacls(path, &["/reset"]);
+        }
+    }
+}
+
+#[test]
+fn a_closed_folder_elsewhere_does_not_stop_the_journal() {
+    let f = Fixture::new();
+    f.seed();
+    if !readable(&f.scan(None)) {
+        return;
+    }
+    let outer = f.source.parent().unwrap().join("outer");
+    let inner = outer.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    fs::write(inner.join("x"), "x").unwrap();
+    let _locked = Locked(vec![outer.clone(), inner.clone()]);
+    Locked::icacls(&inner, &["/inheritance:r"]);
+    Locked::icacls(&outer, &["/inheritance:r"]);
+    fs::write(f.source.join("c/new.txt"), "new").unwrap();
+    let plan = f.scan(None);
+    assert!(
+        matches!(plan.source_scan, SourceScan::Journal { .. }),
+        "{:?}",
+        plan.source_scan
+    );
+    assert_eq!(plan.copies.len(), 1);
+}

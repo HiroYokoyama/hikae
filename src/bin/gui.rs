@@ -572,7 +572,10 @@ impl App {
         self.save_now();
         self.clear_preview();
         self.spawn(ui_ctx, move |ctx, tx| {
-            if let Some(plans) = scan_all(&specs, &options, &ctx, &tx) {
+            if let Some(mut plans) = scan_all(&specs, &options, &ctx, &tx) {
+                for plan in &mut plans {
+                    exec::record_idle(plan, &ctx);
+                }
                 let _ = tx.send(Message::Plans(plans));
             }
         });

@@ -454,3 +454,118 @@ fn guard_unknown_destination_protects_files_from_overwrite() {
         "existing data"
     );
 }
+
+#[test]
+fn an_excluded_folder_survives_a_source_file_of_the_same_name() {
+    let mut f = Fixture::new();
+    f.excludes = vec!["build/".into()];
+    write(&f.source.join("a.txt"), "a");
+    f.run();
+    write(&f.dest.join("build/keep.txt"), "keep");
+    write(&f.source.join("build"), "a file");
+    let plan = f.scan_full();
+    assert!(!plan.has_work());
+    assert_eq!(plan.warnings.len(), 1);
+    exec::execute(plan, &RunContext::silent(), true).unwrap();
+    assert!(f.dest.join("build/keep.txt").exists());
+}
+
+#[test]
+fn drive_system_folders_are_left_alone_on_both_sides() {
+    let f = Fixture::new();
+    write(&f.source.join("a.txt"), "a");
+    write(&f.source.join("$RECYCLE.BIN/S-1/one"), "source");
+    write(&f.source.join("sub/$RECYCLE.BIN/x"), "ordinary");
+    write(&f.dest.join("$RECYCLE.BIN/S-1/two"), "dest");
+    write(&f.dest.join("System Volume Information/x"), "dest");
+    let plan = f.scan();
+    assert!(plan.guard.is_none());
+    assert_eq!(plan.copies.len(), 2);
+    exec::execute(plan, &RunContext::silent(), false).unwrap();
+    assert!(!f.dest.join("$RECYCLE.BIN/S-1/one").exists());
+    assert!(f.dest.join("$RECYCLE.BIN/S-1/two").exists());
+    assert!(f.dest.join("System Volume Information/x").exists());
+    // At the top only: elsewhere the name means nothing.
+    assert!(f.dest.join("sub/$RECYCLE.BIN/x").exists());
+    assert!(!f.scan_full().has_work());
+}
+
+#[test]
+fn a_source_with_only_system_folders_counts_as_empty() {
+    let f = Fixture::new();
+    write(&f.source.join("a.txt"), "a");
+    f.run();
+    fs::remove_file(f.source.join("a.txt")).unwrap();
+    write(&f.source.join("System Volume Information/x"), "x");
+    assert!(f.scan().guard.is_some());
+}
+
+#[test]
+fn an_idle_full_preview_is_remembered() {
+    let f = Fixture::new();
+    write(&f.source.join("a.txt"), "a");
+    f.run();
+    fs::write(f.dest.join(".hikae-state"), "stale").unwrap();
+    let mut plan = f.scan();
+    assert!(matches!(plan.dest_scan, DestScan::Full(_)));
+    exec::record_idle(&mut plan, &RunContext::silent());
+    // Carrying it out later must not replace the saved state with an empty one.
+    exec::execute(plan, &RunContext::silent(), false).unwrap();
+    let next = f.scan();
+    assert_eq!(next.dest_scan, DestScan::Cached);
+    assert_eq!(next.stats.unchanged, 1);
+    write(&f.source.join("b.txt"), "b");
+    assert_eq!(f.scan().copies.len(), 1);
+}
+
+#[test]
+fn a_preview_with_work_or_a_new_destination_is_not_recorded() {
+    let f = Fixture::new();
+    write(&f.source.join("a.txt"), "a");
+    let mut plan = f.scan();
+    exec::record_idle(&mut plan, &RunContext::silent());
+    assert!(!f.dest.exists());
+    exec::execute(plan, &RunContext::silent(), false).unwrap();
+    assert!(f.dest.join("a.txt").exists());
+
+    fs::remove_file(f.dest.join(".hikae-state")).unwrap();
+    let mut plan = f.scan();
+    exec::record_idle(&mut plan, &RunContext::silent());
+    assert!(!f.dest.join(".hikae-state").exists());
+}
+
+#[test]
+fn a_removed_folder_holding_an_excluded_file_settles() {
+    let mut f = Fixture::new();
+    f.excludes = vec!["*.log".into()];
+    write(&f.source.join("a.txt"), "a");
+    write(&f.source.join("g/h/old.txt"), "old");
+    write(&f.source.join("g/i/old.txt"), "old");
+    f.run();
+    write(&f.dest.join("g/h/x.log"), "keep");
+    fs::remove_dir_all(f.source.join("g")).unwrap();
+    exec::execute(f.scan_full(), &RunContext::silent(), true).unwrap();
+    assert!(f.dest.join("g/h/x.log").exists());
+    assert!(!f.dest.join("g/h/old.txt").exists());
+    assert!(!f.dest.join("g/i").exists());
+    assert!(!f.scan().has_work());
+    // Once it is no longer excluded, it goes.
+    f.excludes.clear();
+    exec::execute(f.scan(), &RunContext::silent(), true).unwrap();
+    assert!(!f.dest.join("g").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn names_that_are_not_unicode_stay_apart() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new();
+    // Two different characters in Shift-JIS.
+    let names = [b"\x82\xa0", b"\x82\xa2"].map(|n| std::ffi::OsStr::from_bytes(n));
+    for name in names {
+        fs::write(f.source.join(name), "x").unwrap();
+    }
+    f.run();
+    assert!(names.iter().all(|name| f.dest.join(name).exists()));
+    assert!(!f.scan_full().has_work());
+}

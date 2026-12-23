@@ -260,6 +260,10 @@ mod windows_impl {
     use std::io;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
         GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, OpenFileById,
@@ -267,6 +271,7 @@ mod windows_impl {
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Ioctl::{FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
     const ACCESS_DENIED: i32 = 5;
@@ -437,6 +442,53 @@ mod windows_impl {
         Ok(changes)
     }
 
+    /// Lets this process open folders its account cannot, to learn where they are.
+    /// Turned off again on drop, so that nothing else runs with it.
+    struct BackupRight(HANDLE);
+
+    impl BackupRight {
+        /// None without administrator rights, which leaves everything as it was.
+        fn enable() -> Option<Self> {
+            let mut token: HANDLE = std::ptr::null_mut();
+            let access = TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY;
+            if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) } == 0 {
+                return None;
+            }
+            let right = Self(token);
+            right.set(SE_PRIVILEGE_ENABLED).then_some(right)
+        }
+
+        fn set(&self, attributes: u32) -> bool {
+            let mut state: TOKEN_PRIVILEGES = unsafe { std::mem::zeroed() };
+            state.PrivilegeCount = 1;
+            state.Privileges[0].Attributes = attributes;
+            unsafe {
+                LookupPrivilegeValueW(
+                    std::ptr::null(),
+                    SE_BACKUP_NAME,
+                    &mut state.Privileges[0].Luid,
+                ) != 0
+                    && AdjustTokenPrivileges(
+                        self.0,
+                        0,
+                        &state,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    ) != 0
+            }
+        }
+    }
+
+    impl Drop for BackupRight {
+        fn drop(&mut self) {
+            self.set(0);
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
     fn final_path(root: &Handle, reference: u64) -> io::Result<PathBuf> {
         let mut descriptor: FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
         descriptor.dwSize = std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32;
@@ -542,6 +594,9 @@ mod windows_impl {
             });
         }
         let root = open(source.as_os_str(), FILE_READ_ATTRIBUTES).map_err(failure)?;
+        // The journal covers the whole volume. One folder closed to this account,
+        // anywhere on it, would otherwise stop the shortcut for every source.
+        let _right = BackupRight::enable();
         Ok(Keys {
             listed: resolve(&root, source, &changes.listed, &changes.gone)?,
             trees: resolve(&root, source, &changes.trees, &changes.gone)?,
